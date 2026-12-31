@@ -6,6 +6,7 @@ import { LanguageCourseView } from './components/LanguageCourseView.tsx';
 import { OwnerGateBanner } from './components/OwnerGateBanner.tsx';
 import { ProgressView } from './components/ProgressView.tsx';
 import { SpanishCourseView } from './components/SpanishCourseView.tsx';
+import { SplashScreen } from './components/SplashScreen.tsx';
 import { TrilingualStudioView } from './components/TrilingualStudioView.tsx';
 import { TutorChatView } from './components/TutorChatView.tsx';
 import {
@@ -28,6 +29,7 @@ interface LockState {
 }
 
 export default function App() {
+  const [showSplash, setShowSplash] = useState(true);
   const [tab, setTab] = useState<ActiveTab>('spanish');
   const [activeCourseLang, setActiveCourseLang] = useState<LanguageCode>('es');
   const [progress, setProgress] = useState<LearnerProgress>(() => loadProgress());
@@ -82,6 +84,12 @@ export default function App() {
   );
   const handleUpdatePrefs = (patch: Partial<LearnerProgress['preferences']>) =>
     setProgress((p) => ({ ...p, preferences: { ...p.preferences, ...patch } }));
+
+  const handleSplashDone = useCallback(() => setShowSplash(false), []);
+
+  if (showSplash) {
+    return <SplashScreen onDone={handleSplashDone} />;
+  }
 
   return (
     <div className="min-h-screen bg-[#f7f5f0] text-[#18181b]">
