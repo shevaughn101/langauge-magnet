@@ -7,8 +7,28 @@ const LANG_TAGS: Record<LanguageCode, string[]> = {
   ko: ['ko-KR', 'ko'],
 };
 
+const NATURAL_VOICE_HINTS = [
+  'natural',
+  'neural',
+  'online',
+  'enhanced',
+  'premium',
+  'google',
+  'aria',
+  'jenny',
+  'ava',
+  'andrew',
+  'samantha',
+  'dalia',
+  'paulina',
+  'denise',
+  'xiaoxiao',
+  'sunhi',
+];
+
 let cachedVoices: SpeechSynthesisVoice[] = [];
 let listenerAttached = false;
+let queueToken = 0;
 
 function refreshVoices(): SpeechSynthesisVoice[] {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
@@ -35,6 +55,7 @@ export function isSpeechSupported(): boolean {
 }
 
 export function stopSpeaking(): void {
+  queueToken += 1;
   if (isSpeechSupported()) {
     try {
       window.speechSynthesis.cancel();
@@ -44,26 +65,67 @@ export function stopSpeaking(): void {
   }
 }
 
+function scoreVoice(voice: SpeechSynthesisVoice, preferredTags: string[]): number {
+  const langLower = voice.lang.toLowerCase();
+  const nameLower = voice.name.toLowerCase();
+
+  let score = 0;
+  for (let i = 0; i < preferredTags.length; i += 1) {
+    const tag = preferredTags[i].toLowerCase();
+    if (langLower === tag) {
+      score += 100 - i * 10;
+      break;
+    }
+    if (langLower.startsWith(tag)) {
+      score += 60 - i * 10;
+      break;
+    }
+  }
+  if (score === 0) return 0;
+
+  if (NATURAL_VOICE_HINTS.some((hint) => nameLower.includes(hint))) {
+    score += 35;
+  }
+  if (!voice.localService) {
+    // Cloud/online voices in Edge & Chrome generally sound far more human.
+    score += 15;
+  }
+  return score;
+}
+
 function pickBestVoice(lang: LanguageCode | 'en'): SpeechSynthesisVoice | undefined {
   const voices = refreshVoices();
   if (voices.length === 0) return undefined;
 
-  const preferredTags =
-    lang === 'en'
-      ? ['en-US', 'en-GB', 'en']
-      : LANG_TAGS[lang];
+  const preferredTags = lang === 'en' ? ['en-US', 'en-GB', 'en'] : LANG_TAGS[lang];
+  let best: SpeechSynthesisVoice | undefined;
+  let bestScore = 0;
 
-  for (const tag of preferredTags) {
-    const exact = voices.find((v) => v.lang.toLowerCase() === tag.toLowerCase());
-    if (exact) return exact;
-    const prefix = voices.find((v) => v.lang.toLowerCase().startsWith(tag.toLowerCase()));
-    if (prefix) return prefix;
+  for (const voice of voices) {
+    const s = scoreVoice(voice, preferredTags);
+    if (s > bestScore) {
+      bestScore = s;
+      best = voice;
+    }
   }
-  return undefined;
+  return best;
+}
+
+function cleanForSpeech(text: string): string {
+  return text
+    .replace(/[“”"]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export interface SpeechSegment {
+  text: string;
+  lang: LanguageCode | 'en';
+  rate?: number;
 }
 
 /**
- * Speaks text aloud through the device speaker with async voice loading and callbacks.
+ * Speaks a single phrase aloud through the device speaker using the most natural matching voice.
  */
 export function speakText(
   text: string,
@@ -71,12 +133,26 @@ export function speakText(
   rate = 0.92,
   onEnd?: () => void,
 ): void {
-  if (!isSpeechSupported() || !text.trim()) {
-    onEnd?.();
+  speakSegments([{ text, lang, rate }], onEnd);
+}
+
+/**
+ * Speaks an ordered sequence of segments, seamlessly switching between natural English
+ * explanations and native target-language voices so phrases never sound robotic.
+ */
+export function speakSegments(segments: SpeechSegment[], onAllEnd?: () => void): void {
+  const valid = segments
+    .map((s) => ({ ...s, text: cleanForSpeech(s.text) }))
+    .filter((s) => s.text.length > 0);
+
+  if (!isSpeechSupported() || valid.length === 0) {
+    onAllEnd?.();
     return;
   }
 
   initSpeechVoices();
+  const currentToken = queueToken + 1;
+  queueToken = currentToken;
 
   try {
     window.speechSynthesis.cancel();
@@ -85,27 +161,44 @@ export function speakText(
     // Ignore browser quirks.
   }
 
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = lang === 'en' ? 'en-US' : DIALECT_INFO[lang].bcp47;
-  utterance.volume = 1.0;
-  utterance.rate = Math.max(0.65, Math.min(1.25, rate));
+  let index = 0;
 
-  const voice = pickBestVoice(lang);
-  if (voice) {
-    utterance.voice = voice;
-  }
+  const playNext = () => {
+    if (queueToken !== currentToken) return;
+    if (index >= valid.length) {
+      onAllEnd?.();
+      return;
+    }
 
-  if (onEnd) {
-    utterance.onend = () => onEnd();
-    utterance.onerror = () => onEnd();
-  }
+    const seg = valid[index];
+    index += 1;
 
-  // Slight timeout prevents Chrome from silently dropping speech right after cancel().
-  window.setTimeout(() => {
+    const utterance = new SpeechSynthesisUtterance(seg.text);
+    utterance.lang = seg.lang === 'en' ? 'en-US' : DIALECT_INFO[seg.lang].bcp47;
+    utterance.volume = 1.0;
+    utterance.rate = Math.max(0.7, Math.min(1.15, seg.rate ?? (seg.lang === 'en' ? 0.96 : 0.9)));
+    utterance.pitch = 1.0;
+
+    const voice = pickBestVoice(seg.lang);
+    if (voice) {
+      utterance.voice = voice;
+    }
+
+    utterance.onend = () => {
+      if (queueToken !== currentToken) return;
+      window.setTimeout(playNext, 140);
+    };
+    utterance.onerror = () => {
+      if (queueToken !== currentToken) return;
+      window.setTimeout(playNext, 80);
+    };
+
     try {
       window.speechSynthesis.speak(utterance);
     } catch {
-      onEnd?.();
+      playNext();
     }
-  }, 40);
+  };
+
+  window.setTimeout(playNext, 50);
 }

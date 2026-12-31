@@ -1,19 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { GraduationCap, Mic, RotateCcw, Send, Square, Volume2, VolumeX } from 'lucide-react';
+import {
+  GraduationCap,
+  Mic,
+  Phone,
+  PhoneOff,
+  RotateCcw,
+  Send,
+  Square,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { TUTOR_TRACKS, type TutorStep } from '../data/courses/tutor-lessons.ts';
 import {
   isSpeechRecognitionSupported,
   scoreSpokenAttempt,
   startSpeechCapture,
 } from '../lib/speech-recognition.ts';
-import { isSpeechSupported, speakText, stopSpeaking } from '../lib/speech.ts';
+import { isSpeechSupported, speakSegments, stopSpeaking, type SpeechSegment } from '../lib/speech.ts';
 import { DIALECT_INFO, type LanguageCode } from '../lib/types.ts';
 
 interface ChatMessage {
   id: string;
   role: 'teacher' | 'user';
   text: string;
-  speakLang?: LanguageCode | 'en';
+  segments?: SpeechSegment[];
   correction?: {
     accuracy: number;
     expected: string;
@@ -22,22 +32,38 @@ interface ChatMessage {
   };
 }
 
+type CallPhase = 'idle' | 'speaking' | 'listening' | 'waiting';
+
 interface TutorChatViewProps {
   initialLang: LanguageCode;
   speechRate: number;
 }
 
+function formatCallTime(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
   const [lang, setLang] = useState<LanguageCode>(initialLang);
-  const [started, setStarted] = useState(false);
+  const [callActive, setCallActive] = useState(false);
+  const [callPhase, setCallPhase] = useState<CallPhase>('idle');
+  const [callSeconds, setCallSeconds] = useState(0);
   const [stepIdx, setStepIdx] = useState(0);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
-  const [listening, setListening] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [autoListen, setAutoListen] = useState(true);
   const [micNote, setMicNote] = useState<string | null>(null);
+
+  const callActiveRef = useRef(false);
+  const voiceEnabledRef = useRef(true);
+  const autoListenRef = useRef(true);
   const stopMicRef = useRef<(() => void) | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const stepIdxRef = useRef(0);
+  const langRef = useRef<LanguageCode>(initialLang);
 
   const track = TUTOR_TRACKS[lang];
   const currentStep: TutorStep | undefined = track.steps[stepIdx];
@@ -45,153 +71,295 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
   const ttsOk = useMemo(() => isSpeechSupported(), []);
 
   useEffect(() => {
+    callActiveRef.current = callActive;
+  }, [callActive]);
+
+  useEffect(() => {
+    voiceEnabledRef.current = voiceEnabled;
+  }, [voiceEnabled]);
+
+  useEffect(() => {
+    autoListenRef.current = autoListen;
+  }, [autoListen]);
+
+  useEffect(() => {
+    stepIdxRef.current = stepIdx;
+  }, [stepIdx]);
+
+  useEffect(() => {
+    langRef.current = lang;
+  }, [lang]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
   useEffect(() => {
+    if (!callActive) return;
+    const id = window.setInterval(() => {
+      setCallSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [callActive]);
+
+  useEffect(() => {
     return () => {
+      callActiveRef.current = false;
       stopMicRef.current?.();
       stopSpeaking();
     };
   }, []);
 
-  function addTeacherMessage(msg: Omit<ChatMessage, 'id' | 'role'>, alsoSpeak = true) {
-    const full: ChatMessage = {
-      id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      role: 'teacher',
-      ...msg,
-    };
-    setMessages((prev) => [...prev, full]);
-    if (alsoSpeak && voiceEnabled && ttsOk) {
-      speakText(msg.text, msg.speakLang ?? 'en', msg.speakLang === 'en' || !msg.speakLang ? 0.96 : speechRate);
+  function openMicForTurn() {
+    if (!recOk || !callActiveRef.current) {
+      setCallPhase('waiting');
+      return;
+    }
+
+    stopMicRef.current?.();
+    stopSpeaking();
+    setMicNote(null);
+    setCallPhase('listening');
+
+    const stop = startSpeechCapture({
+      lang: langRef.current,
+      onInterim: (t) => setInputText(t),
+      onFinal: (t) => {
+        stopMicRef.current = null;
+        handleUserSubmit(t);
+      },
+      onError: (msg) => {
+        stopMicRef.current = null;
+        setMicNote(msg);
+        setCallPhase('waiting');
+      },
+      onEnd: () => {
+        stopMicRef.current = null;
+        setCallPhase((prev) => (prev === 'listening' ? 'waiting' : prev));
+      },
+    });
+
+    if (stop) {
+      stopMicRef.current = stop;
+    } else {
+      setCallPhase('waiting');
     }
   }
 
-  function handleStart(selectedLang: LanguageCode = lang) {
+  function speakAndMaybeListen(segments: SpeechSegment[], listenAfter = true) {
+    if (!voiceEnabledRef.current || !ttsOk) {
+      if (listenAfter && callActiveRef.current && autoListenRef.current && recOk) {
+        window.setTimeout(openMicForTurn, 200);
+      } else {
+        setCallPhase('waiting');
+      }
+      return;
+    }
+
+    setCallPhase('speaking');
+    speakSegments(segments, () => {
+      if (!callActiveRef.current) {
+        setCallPhase('idle');
+        return;
+      }
+      if (listenAfter && autoListenRef.current && recOk) {
+        // Brief pause after speaker finishes so the mic doesn't hear the speaker's tail.
+        window.setTimeout(openMicForTurn, 380);
+      } else {
+        setCallPhase('waiting');
+      }
+    });
+  }
+
+  function handleStartCall(selectedLang: LanguageCode = lang) {
     stopMicRef.current?.();
     stopSpeaking();
     const targetTrack = TUTOR_TRACKS[selectedLang];
     const first = targetTrack.steps[0];
+
     setLang(selectedLang);
-    setStarted(true);
+    langRef.current = selectedLang;
     setStepIdx(0);
+    stepIdxRef.current = 0;
+    setCallSeconds(0);
+    setCallActive(true);
+    callActiveRef.current = true;
     setMicNote(null);
     setInputText('');
+
+    const introSegments: SpeechSegment[] = [
+      { text: first.teacherExplain, lang: 'en', rate: 0.96 },
+      { text: first.promptAsk, lang: 'en', rate: 0.96 },
+    ];
+
     setMessages([
       {
-        id: 'intro-1',
+        id: `intro-${Date.now()}`,
         role: 'teacher',
-        text: `${targetTrack.intro}\n\n${first.teacherExplain}\n\n${first.promptAsk}`,
-        speakLang: 'en',
+        text: `${first.teacherExplain}\n\n${first.promptAsk}`,
+        segments: introSegments,
       },
     ]);
-    if (voiceEnabled && ttsOk) {
-      speakText(`${first.teacherExplain} ${first.promptAsk}`, 'en', 0.96);
-    }
+
+    speakAndMaybeListen(introSegments, true);
+  }
+
+  function handleEndCall() {
+    callActiveRef.current = false;
+    setCallActive(false);
+    setCallPhase('idle');
+    stopMicRef.current?.();
+    stopMicRef.current = null;
+    stopSpeaking();
   }
 
   function handleUserSubmit(rawText: string) {
     const cleaned = rawText.trim();
-    if (!cleaned || !currentStep) return;
+    const activeLang = langRef.current;
+    const activeTrack = TUTOR_TRACKS[activeLang];
+    const activeIdx = stepIdxRef.current;
+    const step = activeTrack.steps[activeIdx];
+    if (!cleaned || !step) return;
 
+    stopMicRef.current?.();
+    stopMicRef.current = null;
     setMicNote(null);
     setInputText('');
+
     setMessages((prev) => [
       ...prev,
       {
         id: `u-${Date.now()}`,
         role: 'user',
         text: cleaned,
-        speakLang: lang,
       },
     ]);
 
-    const scored = scoreSpokenAttempt(currentStep.expectedTarget, cleaned, lang);
-    const nextIdx = stepIdx + 1;
-    const nextStep = track.steps[nextIdx];
+    const scored = scoreSpokenAttempt(step.expectedTarget, cleaned, activeLang);
+    const nextIdx = activeIdx + 1;
+    const nextStep = activeTrack.steps[nextIdx];
 
     if (scored.accuracy >= 80) {
-      const praiseLine = nextStep
-        ? `${currentStep.praiseReply} Let us build on that.\n\n${nextStep.teacherExplain}\n\n${nextStep.promptAsk}`
-        : `${currentStep.praiseReply} You completed every step in this 1-on-1 ${DIALECT_INFO[lang].label} session! Tap Restart anytime to practice again.`;
+      const segments: SpeechSegment[] = [
+        { text: step.praiseReply, lang: 'en', rate: 0.97 },
+        { text: step.expectedTarget, lang: activeLang, rate: speechRate },
+      ];
+      if (nextStep) {
+        segments.push(
+          { text: nextStep.teacherExplain, lang: 'en', rate: 0.96 },
+          { text: nextStep.promptAsk, lang: 'en', rate: 0.96 },
+        );
+      } else {
+        segments.push({
+          text: `You finished every step of your live ${DIALECT_INFO[activeLang].label} call! Great work.`,
+          lang: 'en',
+          rate: 0.96,
+        });
+      }
 
-      addTeacherMessage({
-        text: praiseLine,
-        speakLang: 'en',
-        correction: {
-          accuracy: scored.accuracy,
-          expected: currentStep.expectedTarget,
-          subline: currentStep.expectedSubline,
-          whyFix: 'Spot on! Listen to the native button to mirror the exact rhythm.',
+      const displayText = nextStep
+        ? `${step.praiseReply}\n\n${nextStep.teacherExplain}\n\n${nextStep.promptAsk}`
+        : `${step.praiseReply} You completed every step in this live ${DIALECT_INFO[activeLang].label} call!`;
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `t-${Date.now()}`,
+          role: 'teacher',
+          text: displayText,
+          segments,
+          correction: {
+            accuracy: scored.accuracy,
+            expected: step.expectedTarget,
+            subline: step.expectedSubline,
+            whyFix: 'Spot on! Listen to the native model to mirror the exact rhythm.',
+          },
         },
-      });
+      ]);
+
       if (nextStep) {
         setStepIdx(nextIdx);
+        stepIdxRef.current = nextIdx;
+        speakAndMaybeListen(segments, true);
+      } else {
+        speakAndMaybeListen(segments, false);
       }
     } else {
-      addTeacherMessage({
-        text: `Good try! The natural way to say that is:\n\n“${currentStep.expectedTarget}”${
-          currentStep.expectedSubline ? ` (${currentStep.expectedSubline})` : ''
-        }\n\nWhy: ${currentStep.whyFix}\n\nGive it one more try, or tap Skip to move ahead!`,
-        speakLang: lang,
-        correction: {
-          accuracy: scored.accuracy,
-          expected: currentStep.expectedTarget,
-          subline: currentStep.expectedSubline,
-          whyFix: currentStep.whyFix,
+      const segments: SpeechSegment[] = [
+        { text: 'Good try. Here is how a native says it:', lang: 'en', rate: 0.96 },
+        { text: step.expectedTarget, lang: activeLang, rate: Math.min(speechRate, 0.88) },
+        { text: `${step.whyFix} Try saying it once more!`, lang: 'en', rate: 0.96 },
+      ];
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `t-${Date.now()}`,
+          role: 'teacher',
+          text: `Good try! The natural way is:\n\n“${step.expectedTarget}”${
+            step.expectedSubline ? ` (${step.expectedSubline})` : ''
+          }\n\nWhy: ${step.whyFix}\n\nTry saying it once more, or tap Skip.`,
+          segments,
+          correction: {
+            accuracy: scored.accuracy,
+            expected: step.expectedTarget,
+            subline: step.expectedSubline,
+            whyFix: step.whyFix,
+          },
         },
-      });
+      ]);
+
+      speakAndMaybeListen(segments, true);
     }
   }
 
   function handleSkipStep() {
     if (!currentStep) return;
+    stopMicRef.current?.();
+    stopSpeaking();
     const nextIdx = stepIdx + 1;
     const nextStep = track.steps[nextIdx];
     if (!nextStep) {
-      addTeacherMessage({
-        text: `Great session! Tap Restart to run through ${DIALECT_INFO[lang].label} again or switch languages above.`,
-        speakLang: 'en',
-      });
+      const doneSegs: SpeechSegment[] = [
+        { text: `Great call! Tap Restart anytime to practice ${DIALECT_INFO[lang].label} again.`, lang: 'en' },
+      ];
+      setMessages((prev) => [
+        ...prev,
+        { id: `t-${Date.now()}`, role: 'teacher', text: doneSegs[0].text, segments: doneSegs },
+      ]);
+      speakAndMaybeListen(doneSegs, false);
       return;
     }
+
+    const segments: SpeechSegment[] = [
+      { text: 'No worries. That phrase is:', lang: 'en' },
+      { text: currentStep.expectedTarget, lang, rate: speechRate },
+      { text: nextStep.teacherExplain, lang: 'en' },
+      { text: nextStep.promptAsk, lang: 'en' },
+    ];
+
     setStepIdx(nextIdx);
-    addTeacherMessage({
-      text: `No problem! The answer was “${currentStep.expectedTarget}”. Let us move on:\n\n${nextStep.teacherExplain}\n\n${nextStep.promptAsk}`,
-      speakLang: 'en',
-    });
+    stepIdxRef.current = nextIdx;
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `t-${Date.now()}`,
+        role: 'teacher',
+        text: `The phrase was “${currentStep.expectedTarget}”. Let us continue:\n\n${nextStep.teacherExplain}\n\n${nextStep.promptAsk}`,
+        segments,
+      },
+    ]);
+    speakAndMaybeListen(segments, true);
   }
 
   function handleToggleMic() {
-    if (listening) {
+    if (callPhase === 'listening') {
       stopMicRef.current?.();
       stopMicRef.current = null;
-      setListening(false);
+      setCallPhase('waiting');
       return;
     }
-
-    setMicNote(null);
-    const stop = startSpeechCapture({
-      lang,
-      onInterim: (t) => setInputText(t),
-      onFinal: (t) => {
-        setListening(false);
-        handleUserSubmit(t);
-      },
-      onError: (msg) => {
-        setMicNote(msg);
-        setListening(false);
-      },
-      onEnd: () => {
-        stopMicRef.current = null;
-        setListening(false);
-      },
-    });
-
-    if (stop) {
-      stopMicRef.current = stop;
-      setListening(true);
-    }
+    openMicForTurn();
   }
 
   return (
@@ -201,36 +369,39 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold text-zinc-900">
               <GraduationCap className="h-5 w-5 text-amber-700" aria-hidden="true" />
-              1-on-1 Speaking Teacher (Language Transfer Style)
+              1-on-1 Live Call Teacher
             </h2>
             <p className="text-xs text-zinc-600">
-              Press Start — the teacher explains one building block aloud on your device speaker, asks you to respond,
-              and gently fixes what you say.
+              Switches seamlessly between a natural English explanation voice and the native target-language voice,
+              taking live turns just like a real tutor call.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              aria-pressed={autoListen}
+              onClick={() => setAutoListen((v) => !v)}
+              className={`min-h-[38px] rounded-xl border px-3 text-xs font-medium transition ${
+                autoListen
+                  ? 'border-sky-300 bg-sky-50 text-sky-900'
+                  : 'border-zinc-300 bg-white text-zinc-600'
+              }`}
+            >
+              Auto-listen: {autoListen ? 'On' : 'Off'}
+            </button>
+            <button
+              type="button"
               onClick={() => {
-                setVoiceEnabled((v) => !v);
-                if (voiceEnabled) stopSpeaking();
+                const next = !voiceEnabled;
+                setVoiceEnabled(next);
+                if (!next) stopSpeaking();
               }}
               className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
             >
               {voiceEnabled ? <Volume2 className="h-3.5 w-3.5 text-emerald-600" /> : <VolumeX className="h-3.5 w-3.5 text-zinc-400" />}
               Speaker: {voiceEnabled ? 'On' : 'Off'}
             </button>
-            {started && (
-              <button
-                type="button"
-                onClick={() => handleStart(lang)}
-                className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                Restart
-              </button>
-            )}
           </div>
         </div>
 
@@ -243,7 +414,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
                 type="button"
                 onClick={() => {
                   setLang(code);
-                  if (started) handleStart(code);
+                  if (callActive) handleStartCall(code);
                 }}
                 className={`min-h-[38px] rounded-xl border-2 px-3.5 text-xs font-semibold transition ${
                   active
@@ -258,40 +429,78 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
         </div>
       </section>
 
-      {!started ? (
+      {!callActive ? (
         <section className="rounded-2xl border border-[#e4e0d8] bg-white p-8 text-center shadow-xs">
-          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-800">
-            <GraduationCap className="h-7 w-7" aria-hidden="true" />
+          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-emerald-100 text-emerald-700">
+            <Phone className="h-7 w-7" aria-hidden="true" />
           </div>
           <h3 className="mt-4 text-xl font-semibold text-zinc-900">{track.title}</h3>
           <p className="mx-auto mt-2 max-w-xl text-sm leading-relaxed text-zinc-600">{track.intro}</p>
           <button
             type="button"
-            onClick={() => handleStart(lang)}
-            className="mt-6 inline-flex min-h-[48px] items-center gap-2 rounded-2xl border-b-[3px] border-emerald-800 bg-emerald-600 px-6 text-sm font-semibold text-white transition hover:bg-emerald-700"
+            onClick={() => handleStartCall(lang)}
+            className="mt-6 inline-flex min-h-[50px] items-center gap-2.5 rounded-full border-b-[3px] border-emerald-800 bg-emerald-600 px-7 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
           >
-            <Volume2 className="h-4 w-4" aria-hidden="true" />
-            Start 1-on-1 Lesson
+            <Phone className="h-4 w-4" aria-hidden="true" />
+            Start Live Call
           </button>
         </section>
       ) : (
-        <section className="flex flex-col rounded-2xl border border-[#e4e0d8] bg-white shadow-xs">
-          {/* Header status bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#ece8df] px-5 py-3">
-            <span className="text-xs font-semibold text-zinc-800">
-              {track.title} · Step {Math.min(stepIdx + 1, track.steps.length)} of {track.steps.length}
-            </span>
-            <button
-              type="button"
-              onClick={handleSkipStep}
-              className="text-xs font-medium text-amber-800 hover:underline"
-            >
-              Skip / next step
-            </button>
+        <section className="flex flex-col overflow-hidden rounded-2xl border border-[#e4e0d8] bg-white shadow-xs">
+          {/* Active Call Top Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-900 px-5 py-3.5 text-white">
+            <div className="flex items-center gap-3">
+              <span
+                className={`h-3 w-3 rounded-full ${
+                  callPhase === 'speaking'
+                    ? 'animate-pulse bg-emerald-400'
+                    : callPhase === 'listening'
+                      ? 'animate-pulse bg-sky-400'
+                      : 'bg-amber-400'
+                }`}
+              />
+              <div>
+                <div className="text-sm font-semibold">{DIALECT_INFO[lang].label} Teacher · Live Call</div>
+                <div className="font-mono text-[11px] text-zinc-300">
+                  {formatCallTime(callSeconds)} ·{' '}
+                  {callPhase === 'speaking'
+                    ? 'Teacher speaking...'
+                    : callPhase === 'listening'
+                      ? 'Your turn — listening...'
+                      : 'Your turn — tap Speak or type'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleStartCall(lang)}
+                className="flex min-h-[36px] items-center gap-1 rounded-full bg-zinc-800 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Restart
+              </button>
+              <button
+                type="button"
+                onClick={handleSkipStep}
+                className="min-h-[36px] rounded-full bg-zinc-800 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+              >
+                Skip
+              </button>
+              <button
+                type="button"
+                onClick={handleEndCall}
+                className="flex min-h-[36px] items-center gap-1.5 rounded-full bg-rose-600 px-3.5 text-xs font-semibold text-white hover:bg-rose-700"
+              >
+                <PhoneOff className="h-3.5 w-3.5" />
+                End call
+              </button>
+            </div>
           </div>
 
           {/* Conversation transcript */}
-          <div className="max-h-[420px] space-y-3 overflow-y-auto p-5">
+          <div className="max-h-[400px] space-y-3 overflow-y-auto p-5">
             {messages.map((msg) => (
               <div
                 key={msg.id}
@@ -316,7 +525,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
                     {ttsOk && (
                       <button
                         type="button"
-                        onClick={() => speakText(msg.correction!.expected, lang, speechRate)}
+                        onClick={() => speakSegments([{ text: msg.correction!.expected, lang, rate: speechRate }])}
                         className="inline-flex items-center gap-1 rounded-lg bg-white px-2 py-0.5 font-medium text-amber-900 hover:bg-amber-100"
                       >
                         <Volume2 className="h-3 w-3" />
@@ -326,20 +535,14 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
                   </div>
                 )}
 
-                {msg.role === 'teacher' && ttsOk && (
+                {msg.role === 'teacher' && msg.segments && ttsOk && (
                   <button
                     type="button"
-                    onClick={() =>
-                      speakText(
-                        msg.text,
-                        msg.speakLang ?? 'en',
-                        msg.speakLang === 'en' || !msg.speakLang ? 0.96 : speechRate,
-                      )
-                    }
+                    onClick={() => speakAndMaybeListen(msg.segments!, false)}
                     className="mt-1 inline-flex items-center gap-1 px-1 text-[11px] font-medium text-zinc-500 hover:text-zinc-900"
                   >
                     <Volume2 className="h-3 w-3" />
-                    Replay on speaker
+                    Replay teacher
                   </button>
                 )}
               </div>
@@ -353,7 +556,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
             </div>
           )}
 
-          {/* Bottom composer */}
+          {/* Call Reply Controls */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -365,16 +568,25 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
               type="button"
               onClick={handleToggleMic}
               disabled={!recOk}
-              className={`flex min-h-[44px] items-center gap-1.5 rounded-xl border-b-[3px] px-4 text-sm font-semibold transition ${
-                listening
+              className={`flex min-h-[44px] items-center gap-1.5 rounded-full border-b-[3px] px-4 text-sm font-semibold transition ${
+                callPhase === 'listening'
                   ? 'border-rose-800 bg-rose-600 text-white'
                   : recOk
                     ? 'border-sky-800 bg-sky-600 text-white hover:bg-sky-700'
                     : 'border-zinc-300 bg-zinc-200 text-zinc-500'
               }`}
             >
-              {listening ? <Square className="h-3.5 w-3.5 fill-current" /> : <Mic className="h-4 w-4" />}
-              {listening ? 'Stop' : 'Speak'}
+              {callPhase === 'listening' ? (
+                <>
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  Stop
+                </>
+              ) : (
+                <>
+                  <Mic className="h-4 w-4" />
+                  Speak
+                </>
+              )}
             </button>
 
             <input
