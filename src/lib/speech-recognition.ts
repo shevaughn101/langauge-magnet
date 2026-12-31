@@ -1,4 +1,5 @@
 import { DIALECT_INFO, type LanguageCode } from './types.ts';
+import { stopSpeaking } from './speech.ts';
 
 export interface WordMatchResult {
   expected: string;
@@ -39,7 +40,7 @@ function editDistance(a: string, b: string): number {
 }
 
 /**
- * Scores a spoken transcript against a target sentence in the chosen language.
+ * Scores a spoken or typed attempt against a target sentence in the chosen language.
  */
 export function scoreSpokenAttempt(target: string, heard: string, lang: LanguageCode): SpeechScoreResult {
   const normTarget = normalizeSpeechText(target);
@@ -51,7 +52,7 @@ export function scoreSpokenAttempt(target: string, heard: string, lang: Language
       heardText: heard,
       words: [],
       label: 'Keep practicing',
-      tip: 'No speech detected. Tap the microphone and speak the full sentence clearly.',
+      tip: 'No speech detected. Speak clearly or type your reply below to check it.',
     };
   }
 
@@ -74,10 +75,12 @@ export function scoreSpokenAttempt(target: string, heard: string, lang: Language
     words = rawTokens.map((tok, i) => {
       const nt = tWords[i] ?? normalizeSpeechText(tok);
       const exact = hSet.has(nt);
-      const fuzzy = !exact && hWords.some((hw) => {
-        const d = editDistance(nt, hw);
-        return d <= 1 && nt.length >= 3;
-      });
+      const fuzzy =
+        !exact &&
+        hWords.some((hw) => {
+          const d = editDistance(nt, hw);
+          return d <= 1 && nt.length >= 3;
+        });
       return { expected: tok, matched: exact || fuzzy };
     });
 
@@ -94,14 +97,21 @@ export function scoreSpokenAttempt(target: string, heard: string, lang: Language
     label = 'Sounds great!';
     tip =
       lang === 'zh'
-        ? 'Clear match! Double-check that your tones rise and fall smoothly when matching the native audio.'
+        ? 'Clear match! Double-check that your tones rise and fall smoothly alongside the native audio.'
         : 'Clear match! Compare your rhythm and stress against the native audio button.';
   } else if (accuracy >= 60) {
     label = 'Very close';
-    tip = 'Most words came through cleanly. Focus on the highlighted words below and try once more.';
+    tip = 'Most words came through cleanly. Focus on the unhighlighted words and try once more.';
   }
 
   return { accuracy, heardText: heard, words, label, tip };
+}
+
+interface SpeechRecognitionResultEvent {
+  results: ArrayLike<{
+    isFinal?: boolean;
+    0?: { transcript?: string };
+  }>;
 }
 
 interface SpeechRecognitionInstance {
@@ -109,11 +119,12 @@ interface SpeechRecognitionInstance {
   interimResults: boolean;
   maxAlternatives: number;
   continuous: boolean;
-  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onresult: ((event: SpeechRecognitionResultEvent) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 }
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
@@ -131,58 +142,159 @@ export function isSpeechRecognitionSupported(): boolean {
   return getRecognitionCtor() !== null;
 }
 
+let activeInstance: SpeechRecognitionInstance | null = null;
+
+function clearActiveRecognition() {
+  if (activeInstance) {
+    const prev = activeInstance;
+    activeInstance = null;
+    prev.onresult = null;
+    prev.onerror = null;
+    prev.onend = null;
+    try {
+      prev.abort?.();
+    } catch {
+      // Ignore abort errors on cleanup.
+    }
+  }
+}
+
+/**
+ * Captures a single utterance cleanly without pre-opening getUserMedia
+ * (which causes mic-release race "aborted" errors in Chrome/Edge on Windows).
+ */
 export function startSpeechCapture({
   lang,
-  onResult,
+  onInterim,
+  onFinal,
   onError,
   onEnd,
 }: {
   lang: LanguageCode;
-  onResult: (transcript: string) => void;
+  onInterim: (transcript: string) => void;
+  onFinal: (transcript: string) => void;
   onError: (message: string) => void;
   onEnd: () => void;
 }): (() => void) | null {
   const Ctor = getRecognitionCtor();
   if (!Ctor) {
-    onError('Speech recognition is not supported in this browser. Try Chrome or Edge.');
+    onError('Browser speech recognition is unavailable here (use Chrome or Edge, or type your reply below).');
     return null;
   }
 
+  clearActiveRecognition();
+  stopSpeaking();
+
   const rec = new Ctor();
+  activeInstance = rec;
   rec.lang = DIALECT_INFO[lang].bcp47;
-  rec.interimResults = false;
+  rec.interimResults = true;
   rec.maxAlternatives = 1;
   rec.continuous = false;
 
+  let stoppedByUser = false;
+  let latestTranscript = '';
+  let deliveredFinal = false;
+
+  const finalize = () => {
+    if (deliveredFinal) return;
+    deliveredFinal = true;
+    const text = latestTranscript.trim();
+    if (text) {
+      onFinal(text);
+    }
+    onEnd();
+  };
+
   rec.onresult = (event) => {
-    const first = event.results?.[0]?.[0]?.transcript ?? '';
-    if (first.trim()) {
-      onResult(first.trim());
-    } else {
-      onError('Could not hear a clear sentence. Try again closer to the mic.');
+    const pieces: string[] = [];
+    for (let i = 0; i < event.results.length; i += 1) {
+      const t = event.results[i]?.[0]?.transcript ?? '';
+      if (t.trim()) pieces.push(t.trim());
+    }
+    latestTranscript = pieces.join(' ').trim();
+    if (latestTranscript) {
+      onInterim(latestTranscript);
     }
   };
 
   rec.onerror = (event) => {
-    if (event.error === 'not-allowed') {
-      onError('Microphone access was blocked. Allow microphone permission in your browser bar.');
-    } else if (event.error === 'no-speech') {
-      onError('No speech detected. Tap the mic and speak right away.');
-    } else {
-      onError(`Could not capture audio (${event.error}). Try again.`);
-    }
-  };
+    if (activeInstance !== rec) return;
 
-  rec.onend = () => {
+    if (event.error === 'aborted') {
+      if (stoppedByUser || latestTranscript.trim()) {
+        finalize();
+      } else {
+        clearActiveRecognition();
+        onError(
+          'Browser aborted mic capture (common in Brave or when another app holds the mic). Try Chrome/Edge, check the mic icon, or type your reply right below to still get graded.',
+        );
+        onEnd();
+      }
+      return;
+    }
+
+    if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+      clearActiveRecognition();
+      onError('Microphone permission is blocked. Allow mic access in the address bar, or type your reply below.');
+      onEnd();
+      return;
+    }
+
+    if (event.error === 'no-speech') {
+      if (latestTranscript.trim()) {
+        finalize();
+      } else {
+        clearActiveRecognition();
+        onError('No speech heard. Speak right after tapping Speak, or type your reply below.');
+        onEnd();
+      }
+      return;
+    }
+
+    if (event.error === 'network') {
+      clearActiveRecognition();
+      onError('Speech service could not connect (Brave/offline blocks browser speech). Type your reply below to check it.');
+      onEnd();
+      return;
+    }
+
+    if (event.error === 'audio-capture') {
+      clearActiveRecognition();
+      onError('No active microphone found. Check Windows Sound Input settings, or type your reply below.');
+      onEnd();
+      return;
+    }
+
+    clearActiveRecognition();
+    onError(`Mic unavailable (${event.error}). You can type what you said below to check it.`);
     onEnd();
   };
 
-  rec.start();
+  rec.onend = () => {
+    if (activeInstance !== rec) return;
+    activeInstance = null;
+    finalize();
+  };
+
+  // Start inside a micro-delay after stopSpeaking() so the audio hardware settles.
+  window.setTimeout(() => {
+    if (activeInstance !== rec) return;
+    try {
+      rec.start();
+    } catch {
+      clearActiveRecognition();
+      onError('Could not start mic right now. Try again or type what you said below.');
+      onEnd();
+    }
+  }, 60);
+
   return () => {
+    stoppedByUser = true;
     try {
       rec.stop();
     } catch {
-      // Ignore already-stopped errors.
+      finalize();
     }
   };
 }

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BarChart3, BookOpen, Languages, MessageSquare } from 'lucide-react';
+import { BarChart3, BookOpen, GraduationCap, Languages, MessageSquare } from 'lucide-react';
 import { EverydayScenariosView } from './components/EverydayScenariosView.tsx';
 import { LanguageCourseView } from './components/LanguageCourseView.tsx';
 import { OwnerGateBanner } from './components/OwnerGateBanner.tsx';
 import { ProgressView } from './components/ProgressView.tsx';
 import { SpanishCourseView } from './components/SpanishCourseView.tsx';
 import { TrilingualStudioView } from './components/TrilingualStudioView.tsx';
+import { TutorChatView } from './components/TutorChatView.tsx';
 import {
   loadProgress,
   recordPromptPractice,
@@ -14,9 +15,10 @@ import {
   toggleDayComplete,
   toggleTrilingualSetComplete,
 } from './lib/progress.ts';
+import { initSpeechVoices } from './lib/speech.ts';
 import { DIALECT_INFO, type DrillMode, type LanguageCode, type LearnerProgress } from './lib/types.ts';
 
-type ActiveTab = 'spanish' | 'studio' | 'scenarios' | 'progress';
+type ActiveTab = 'spanish' | 'tutor' | 'studio' | 'scenarios' | 'progress';
 
 interface LockState {
   checked: boolean;
@@ -60,6 +62,7 @@ export default function App() {
 
   useEffect(() => {
     checkOwnerLock();
+    initSpeechVoices();
   }, [checkOwnerLock]);
 
   useEffect(() => {
@@ -105,6 +108,16 @@ export default function App() {
             >
               <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
               Learn
+            </button>
+            <button
+              onClick={() => setTab('tutor')}
+              aria-current={tab === 'tutor' ? 'page' : undefined}
+              className={`flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition ${
+                tab === 'tutor' ? 'bg-zinc-900 text-white' : 'text-zinc-700 hover:bg-zinc-100'
+              }`}
+            >
+              <GraduationCap className="h-3.5 w-3.5" aria-hidden="true" />
+              1-on-1 Teacher
             </button>
             <button
               onClick={() => setTab('studio')}
@@ -195,6 +208,9 @@ export default function App() {
               />
             )}
           </div>
+        )}
+        {tab === 'tutor' && (
+          <TutorChatView initialLang={activeCourseLang} speechRate={progress.preferences.speechRate} />
         )}
         {tab === 'studio' && (
           <TrilingualStudioView
