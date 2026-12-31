@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+:root {
+  --canvas: #f7f5f0;
+  --surface: #ffffff;
+  --surface-muted: #f1eee7;
+  --ink: #18181b;
+  --ink-muted: #52525b;
+  --border: #e4e0d8;
+  --es-accent: #b45309;
+  --es-soft: #fef3c7;
+  --zh-accent: #0f766e;
+  --zh-soft: #ccfbf1;
+  --ko-accent: #3730a3;
+  --ko-soft: #e0e7ff;
+  --warn-accent: #9f1239;
+  --warn-soft: #ffe4e6;
+}
+
+@layer base {
+  html {
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    background-color: var(--canvas);
+    color: var(--ink);
+  }
+
+  button,
+  a,
+  select,
+  input {
+    &:focus-visible {
+      outline: 2px solid #18181b;
+      outline-offset: 2px;
+    }
+  }
+}
+
+.font-zh {
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.font-ko {
+  font-family: "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+}
