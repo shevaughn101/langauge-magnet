@@ -119,6 +119,7 @@ interface SpeechRecognitionInstance {
   interimResults: boolean;
   maxAlternatives: number;
   continuous: boolean;
+  onstart: (() => void) | null;
   onresult: ((event: SpeechRecognitionResultEvent) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
@@ -165,12 +166,14 @@ function clearActiveRecognition() {
  */
 export function startSpeechCapture({
   lang,
+  onStart,
   onInterim,
   onFinal,
   onError,
   onEnd,
 }: {
   lang: LanguageCode;
+  onStart?: () => void;
   onInterim: (transcript: string) => void;
   onFinal: (transcript: string) => void;
   onError: (message: string) => void;
@@ -204,6 +207,12 @@ export function startSpeechCapture({
       onFinal(text);
     }
     onEnd();
+  };
+
+  rec.onstart = () => {
+    if (activeInstance === rec) {
+      onStart?.();
+    }
   };
 
   rec.onresult = (event) => {

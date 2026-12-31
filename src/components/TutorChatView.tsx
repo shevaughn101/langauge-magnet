@@ -6,6 +6,7 @@ import {
   PhoneOff,
   RotateCcw,
   Send,
+  Settings2,
   Square,
   Volume2,
   VolumeX,
@@ -16,7 +17,15 @@ import {
   scoreSpokenAttempt,
   startSpeechCapture,
 } from '../lib/speech-recognition.ts';
-import { isSpeechSupported, speakSegments, stopSpeaking, type SpeechSegment } from '../lib/speech.ts';
+import {
+  getPreferredVoiceURI,
+  getRankedVoices,
+  isSpeechSupported,
+  setPreferredVoiceURI,
+  speakSegments,
+  stopSpeaking,
+  type SpeechSegment,
+} from '../lib/speech.ts';
 import { DIALECT_INFO, type LanguageCode } from '../lib/types.ts';
 
 interface ChatMessage {
@@ -32,7 +41,7 @@ interface ChatMessage {
   };
 }
 
-type CallPhase = 'idle' | 'speaking' | 'listening' | 'waiting';
+type CallPhase = 'idle' | 'speaking' | 'starting-mic' | 'listening' | 'waiting';
 
 interface TutorChatViewProps {
   initialLang: LanguageCode;
@@ -53,13 +62,19 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
   const [stepIdx, setStepIdx] = useState(0);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
+  const [liveHeard, setLiveHeard] = useState('');
   const [voiceEnabled, setVoiceEnabled] = useState(true);
-  const [autoListen, setAutoListen] = useState(true);
+  const [autoListen, setAutoListen] = useState(false);
+  const [showVoiceSettings, setShowVoiceSettings] = useState(false);
+  const [selectedEnVoice, setSelectedEnVoice] = useState(() => getPreferredVoiceURI('en'));
+  const [selectedTargetVoice, setSelectedTargetVoice] = useState(() => getPreferredVoiceURI(initialLang));
   const [micNote, setMicNote] = useState<string | null>(null);
+  const [availableEnVoices, setAvailableEnVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [availableTargetVoices, setAvailableTargetVoices] = useState<SpeechSynthesisVoice[]>([]);
 
   const callActiveRef = useRef(false);
   const voiceEnabledRef = useRef(true);
-  const autoListenRef = useRef(true);
+  const autoListenRef = useRef(false);
   const stopMicRef = useRef<(() => void) | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const stepIdxRef = useRef(0);
@@ -69,6 +84,20 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
   const currentStep: TutorStep | undefined = track.steps[stepIdx];
   const recOk = useMemo(() => isSpeechRecognitionSupported(), []);
   const ttsOk = useMemo(() => isSpeechSupported(), []);
+
+  useEffect(() => {
+    const loadVoices = () => {
+      setAvailableEnVoices(getRankedVoices('en'));
+      setAvailableTargetVoices(getRankedVoices(lang));
+    };
+    loadVoices();
+    const timer = window.setTimeout(loadVoices, 600);
+    return () => window.clearTimeout(timer);
+  }, [lang, showVoiceSettings]);
+
+  useEffect(() => {
+    setSelectedTargetVoice(getPreferredVoiceURI(lang));
+  }, [lang]);
 
   useEffect(() => {
     callActiveRef.current = callActive;
@@ -92,7 +121,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+  }, [messages, liveHeard]);
 
   useEffect(() => {
     if (!callActive) return;
@@ -119,23 +148,32 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
     stopMicRef.current?.();
     stopSpeaking();
     setMicNote(null);
-    setCallPhase('listening');
+    setLiveHeard('');
+    setCallPhase('starting-mic');
 
     const stop = startSpeechCapture({
       lang: langRef.current,
-      onInterim: (t) => setInputText(t),
+      onStart: () => {
+        setCallPhase('listening');
+      },
+      onInterim: (t) => {
+        setLiveHeard(t);
+        setInputText(t);
+      },
       onFinal: (t) => {
         stopMicRef.current = null;
+        setLiveHeard('');
         handleUserSubmit(t);
       },
       onError: (msg) => {
         stopMicRef.current = null;
+        setLiveHeard('');
         setMicNote(msg);
         setCallPhase('waiting');
       },
       onEnd: () => {
         stopMicRef.current = null;
-        setCallPhase((prev) => (prev === 'listening' ? 'waiting' : prev));
+        setCallPhase((prev) => (prev === 'listening' || prev === 'starting-mic' ? 'waiting' : prev));
       },
     });
 
@@ -163,8 +201,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
         return;
       }
       if (listenAfter && autoListenRef.current && recOk) {
-        // Brief pause after speaker finishes so the mic doesn't hear the speaker's tail.
-        window.setTimeout(openMicForTurn, 380);
+        window.setTimeout(openMicForTurn, 420);
       } else {
         setCallPhase('waiting');
       }
@@ -185,6 +222,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
     setCallActive(true);
     callActiveRef.current = true;
     setMicNote(null);
+    setLiveHeard('');
     setInputText('');
 
     const introSegments: SpeechSegment[] = [
@@ -208,6 +246,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
     callActiveRef.current = false;
     setCallActive(false);
     setCallPhase('idle');
+    setLiveHeard('');
     stopMicRef.current?.();
     stopMicRef.current = null;
     stopSpeaking();
@@ -224,6 +263,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
     stopMicRef.current?.();
     stopMicRef.current = null;
     setMicNote(null);
+    setLiveHeard('');
     setInputText('');
 
     setMessages((prev) => [
@@ -317,6 +357,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
     if (!currentStep) return;
     stopMicRef.current?.();
     stopSpeaking();
+    setLiveHeard('');
     const nextIdx = stepIdx + 1;
     const nextStep = track.steps[nextIdx];
     if (!nextStep) {
@@ -353,10 +394,14 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
   }
 
   function handleToggleMic() {
-    if (callPhase === 'listening') {
+    if (callPhase === 'listening' || callPhase === 'starting-mic') {
       stopMicRef.current?.();
       stopMicRef.current = null;
-      setCallPhase('waiting');
+      if (liveHeard.trim()) {
+        handleUserSubmit(liveHeard);
+      } else {
+        setCallPhase('waiting');
+      }
       return;
     }
     openMicForTurn();
@@ -372,12 +417,19 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
               1-on-1 Live Call Teacher
             </h2>
             <p className="text-xs text-zinc-600">
-              Switches seamlessly between a natural English explanation voice and the native target-language voice,
-              taking live turns just like a real tutor call.
+              Pairs a natural English teacher voice with the native target-language voice in a live back-and-forth call.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowVoiceSettings((v) => !v)}
+              className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-3 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              Voices
+            </button>
             <button
               type="button"
               aria-pressed={autoListen}
@@ -404,6 +456,56 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
             </button>
           </div>
         </div>
+
+        {showVoiceSettings && (
+          <div className="mt-4 grid gap-3 rounded-xl border border-[#ece8df] bg-[#faf8f4] p-4 sm:grid-cols-2">
+            <label className="block text-xs">
+              <span className="font-semibold text-zinc-700">English teacher voice</span>
+              <select
+                value={selectedEnVoice}
+                onChange={(e) => {
+                  setSelectedEnVoice(e.target.value);
+                  setPreferredVoiceURI('en', e.target.value);
+                  speakSegments([{ text: 'Hi! Ready for your next lesson?', lang: 'en' }]);
+                }}
+                className="mt-1 min-h-[38px] w-full rounded-lg border border-zinc-300 bg-white px-2.5 text-xs text-zinc-900"
+              >
+                <option value="">Auto (best available)</option>
+                {availableEnVoices.map((v) => (
+                  <option key={v.voiceURI} value={v.voiceURI}>
+                    {v.name} ({v.lang})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-xs">
+              <span className="font-semibold text-zinc-700">{DIALECT_INFO[lang].label} native voice</span>
+              <select
+                value={selectedTargetVoice}
+                onChange={(e) => {
+                  setSelectedTargetVoice(e.target.value);
+                  setPreferredVoiceURI(lang, e.target.value);
+                  if (currentStep) {
+                    speakSegments([{ text: currentStep.expectedTarget, lang, rate: speechRate }]);
+                  }
+                }}
+                className="mt-1 min-h-[38px] w-full rounded-lg border border-zinc-300 bg-white px-2.5 text-xs text-zinc-900"
+              >
+                <option value="">Auto (best available)</option>
+                {availableTargetVoices.map((v) => (
+                  <option key={v.voiceURI} value={v.voiceURI}>
+                    {v.name} ({v.lang})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="text-[11px] text-zinc-500 sm:col-span-2">
+              Tip: Microsoft Edge has ultra-natural <strong>Online (Natural)</strong> voices for free. For studio human
+              audio on Vercel, add an <code>OPENAI_API_KEY</code> environment variable — <code>/api/tts</code> activates
+              automatically with zero code changes.
+            </p>
+          </div>
+        )}
 
         <div className="mt-4 flex flex-wrap gap-2">
           {(['es', 'fr', 'zh', 'ko'] as LanguageCode[]).map((code) => {
@@ -456,7 +558,9 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
                     ? 'animate-pulse bg-emerald-400'
                     : callPhase === 'listening'
                       ? 'animate-pulse bg-sky-400'
-                      : 'bg-amber-400'
+                      : callPhase === 'starting-mic'
+                        ? 'animate-pulse bg-amber-300'
+                        : 'bg-zinc-400'
                 }`}
               />
               <div>
@@ -465,9 +569,11 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
                   {formatCallTime(callSeconds)} ·{' '}
                   {callPhase === 'speaking'
                     ? 'Teacher speaking...'
-                    : callPhase === 'listening'
-                      ? 'Your turn — listening...'
-                      : 'Your turn — tap Speak or type'}
+                    : callPhase === 'starting-mic'
+                      ? 'Opening mic...'
+                      : callPhase === 'listening'
+                        ? 'Mic LIVE — speak now!'
+                        : 'Your turn — tap Speak or type below'}
                 </div>
               </div>
             </div>
@@ -547,6 +653,20 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
                 )}
               </div>
             ))}
+
+            {(callPhase === 'listening' || callPhase === 'starting-mic') && (
+              <div className="flex flex-col items-end">
+                <div className="max-w-[88%] rounded-2xl border-2 border-dashed border-sky-400 bg-sky-50 px-4 py-2.5 text-sm text-sky-950">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-sky-700">
+                    {callPhase === 'starting-mic' ? 'Opening microphone...' : 'Listening live:'}{' '}
+                  </span>
+                  <span className={lang === 'zh' ? 'font-zh' : lang === 'ko' ? 'font-ko' : ''}>
+                    {liveHeard || 'Speak your answer now...'}
+                  </span>
+                </div>
+              </div>
+            )}
+
             <div ref={bottomRef} />
           </div>
 
@@ -569,22 +689,22 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
               onClick={handleToggleMic}
               disabled={!recOk}
               className={`flex min-h-[44px] items-center gap-1.5 rounded-full border-b-[3px] px-4 text-sm font-semibold transition ${
-                callPhase === 'listening'
+                callPhase === 'listening' || callPhase === 'starting-mic'
                   ? 'border-rose-800 bg-rose-600 text-white'
                   : recOk
                     ? 'border-sky-800 bg-sky-600 text-white hover:bg-sky-700'
                     : 'border-zinc-300 bg-zinc-200 text-zinc-500'
               }`}
             >
-              {callPhase === 'listening' ? (
+              {callPhase === 'listening' || callPhase === 'starting-mic' ? (
                 <>
                   <Square className="h-3.5 w-3.5 fill-current" />
-                  Stop
+                  Done &amp; send
                 </>
               ) : (
                 <>
                   <Mic className="h-4 w-4" />
-                  Speak
+                  Tap to speak
                 </>
               )}
             </button>

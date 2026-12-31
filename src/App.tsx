@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BarChart3, BookOpen, GraduationCap, Languages, MessageSquare } from 'lucide-react';
+import { BarChart3, BookOpen, GraduationCap, Languages, Link2, MessageSquare } from 'lucide-react';
+import { ConnectedSpeechView } from './components/ConnectedSpeechView.tsx';
 import { EverydayScenariosView } from './components/EverydayScenariosView.tsx';
 import { LanguageCourseView } from './components/LanguageCourseView.tsx';
 import { OwnerGateBanner } from './components/OwnerGateBanner.tsx';
@@ -18,7 +19,7 @@ import {
 import { initSpeechVoices } from './lib/speech.ts';
 import { DIALECT_INFO, type DrillMode, type LanguageCode, type LearnerProgress } from './lib/types.ts';
 
-type ActiveTab = 'spanish' | 'tutor' | 'studio' | 'scenarios' | 'progress';
+type ActiveTab = 'spanish' | 'tutor' | 'flow' | 'studio' | 'scenarios' | 'progress';
 
 interface LockState {
   checked: boolean;
@@ -120,6 +121,16 @@ export default function App() {
               1-on-1 Teacher
             </button>
             <button
+              onClick={() => setTab('flow')}
+              aria-current={tab === 'flow' ? 'page' : undefined}
+              className={`flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition ${
+                tab === 'flow' ? 'bg-zinc-900 text-white' : 'text-zinc-700 hover:bg-zinc-100'
+              }`}
+            >
+              <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+              Natural Flow
+            </button>
+            <button
               onClick={() => setTab('studio')}
               aria-current={tab === 'studio' ? 'page' : undefined}
               className={`flex min-h-[38px] items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition ${
@@ -211,6 +222,9 @@ export default function App() {
         )}
         {tab === 'tutor' && (
           <TutorChatView initialLang={activeCourseLang} speechRate={progress.preferences.speechRate} />
+        )}
+        {tab === 'flow' && (
+          <ConnectedSpeechView initialLang={activeCourseLang} speechRate={progress.preferences.speechRate} />
         )}
         {tab === 'studio' && (
           <TrilingualStudioView
