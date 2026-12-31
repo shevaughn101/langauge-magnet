@@ -144,11 +144,15 @@ export function isSpeechRecognitionSupported(): boolean {
 }
 
 let activeInstance: SpeechRecognitionInstance | null = null;
+let currentSessionId = 0;
+let lastTeardownAt = 0;
 
 function clearActiveRecognition() {
   if (activeInstance) {
     const prev = activeInstance;
     activeInstance = null;
+    lastTeardownAt = Date.now();
+    prev.onstart = null;
     prev.onresult = null;
     prev.onerror = null;
     prev.onend = null;
@@ -161,8 +165,8 @@ function clearActiveRecognition() {
 }
 
 /**
- * Captures a single utterance cleanly without pre-opening getUserMedia
- * (which causes mic-release race "aborted" errors in Chrome/Edge on Windows).
+ * Captures a single utterance cleanly with unique session IDs and teardown cooldown
+ * so consecutive turns (Step 1 -> Step 2 -> Step 3) never stall or drop audio in Chrome/Edge.
  */
 export function startSpeechCapture({
   lang,
@@ -188,34 +192,49 @@ export function startSpeechCapture({
   clearActiveRecognition();
   stopSpeaking();
 
+  currentSessionId += 1;
+  const sessionId = currentSessionId;
+
   const rec = new Ctor();
   activeInstance = rec;
   rec.lang = DIALECT_INFO[lang].bcp47;
   rec.interimResults = true;
-  rec.maxAlternatives = 1;
+  rec.maxAlternatives = 3;
   rec.continuous = false;
 
   let stoppedByUser = false;
   let latestTranscript = '';
   let deliveredFinal = false;
 
+  const isCurrent = () => sessionId === currentSessionId;
+
   const finalize = () => {
-    if (deliveredFinal) return;
+    if (!isCurrent() || deliveredFinal) return;
     deliveredFinal = true;
     const text = latestTranscript.trim();
+    if (activeInstance === rec) {
+      activeInstance = null;
+      lastTeardownAt = Date.now();
+    }
+    rec.onstart = null;
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+
     if (text) {
       onFinal(text);
+    } else {
+      onEnd();
     }
-    onEnd();
   };
 
   rec.onstart = () => {
-    if (activeInstance === rec) {
-      onStart?.();
-    }
+    if (!isCurrent()) return;
+    onStart?.();
   };
 
   rec.onresult = (event) => {
+    if (!isCurrent()) return;
     const pieces: string[] = [];
     for (let i = 0; i < event.results.length; i += 1) {
       const t = event.results[i]?.[0]?.transcript ?? '';
@@ -228,7 +247,7 @@ export function startSpeechCapture({
   };
 
   rec.onerror = (event) => {
-    if (activeInstance !== rec) return;
+    if (!isCurrent()) return;
 
     if (event.error === 'aborted') {
       if (stoppedByUser || latestTranscript.trim()) {
@@ -255,7 +274,7 @@ export function startSpeechCapture({
         finalize();
       } else {
         clearActiveRecognition();
-        onError('No speech heard. Speak right after tapping Speak, or type your reply below.');
+        onError('No speech heard. Speak right after "Mic LIVE", or type your reply below.');
         onEnd();
       }
       return;
@@ -281,24 +300,27 @@ export function startSpeechCapture({
   };
 
   rec.onend = () => {
-    if (activeInstance !== rec) return;
-    activeInstance = null;
+    if (!isCurrent()) return;
     finalize();
   };
 
-  // Start inside a micro-delay after stopSpeaking() so the audio hardware settles.
+  // Ensure Chrome/Edge audio hardware has fully released the previous TTS/recognition session.
+  const msSinceTeardown = Date.now() - lastTeardownAt;
+  const startDelayMs = Math.max(220, 320 - msSinceTeardown);
+
   window.setTimeout(() => {
-    if (activeInstance !== rec) return;
+    if (!isCurrent() || activeInstance !== rec) return;
     try {
       rec.start();
     } catch {
       clearActiveRecognition();
-      onError('Could not start mic right now. Try again or type what you said below.');
+      onError('Could not start mic right now. Wait one second and tap Speak again.');
       onEnd();
     }
-  }, 60);
+  }, startDelayMs);
 
   return () => {
+    if (!isCurrent()) return;
     stoppedByUser = true;
     try {
       rec.stop();

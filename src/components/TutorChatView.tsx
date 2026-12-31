@@ -76,6 +76,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
   const voiceEnabledRef = useRef(true);
   const autoListenRef = useRef(false);
   const stopMicRef = useRef<(() => void) | null>(null);
+  const micTurnRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const stepIdxRef = useRef(0);
   const langRef = useRef<LanguageCode>(initialLang);
@@ -145,7 +146,14 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
       return;
     }
 
-    stopMicRef.current?.();
+    micTurnRef.current += 1;
+    const turnId = micTurnRef.current;
+
+    if (stopMicRef.current) {
+      const prevStop = stopMicRef.current;
+      stopMicRef.current = null;
+      prevStop();
+    }
     stopSpeaking();
     setMicNote(null);
     setLiveHeard('');
@@ -154,40 +162,52 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
     const stop = startSpeechCapture({
       lang: langRef.current,
       onStart: () => {
+        if (micTurnRef.current !== turnId) return;
         setCallPhase('listening');
       },
       onInterim: (t) => {
+        if (micTurnRef.current !== turnId) return;
         setLiveHeard(t);
         setInputText(t);
       },
       onFinal: (t) => {
+        if (micTurnRef.current !== turnId) return;
         stopMicRef.current = null;
         setLiveHeard('');
         handleUserSubmit(t);
       },
       onError: (msg) => {
+        if (micTurnRef.current !== turnId) return;
         stopMicRef.current = null;
         setLiveHeard('');
         setMicNote(msg);
         setCallPhase('waiting');
       },
       onEnd: () => {
+        if (micTurnRef.current !== turnId) return;
         stopMicRef.current = null;
         setCallPhase((prev) => (prev === 'listening' || prev === 'starting-mic' ? 'waiting' : prev));
       },
     });
 
-    if (stop) {
+    if (stop && micTurnRef.current === turnId) {
       stopMicRef.current = stop;
-    } else {
+    } else if (micTurnRef.current === turnId) {
       setCallPhase('waiting');
     }
   }
 
   function speakAndMaybeListen(segments: SpeechSegment[], listenAfter = true) {
+    micTurnRef.current += 1;
+    if (stopMicRef.current) {
+      const prevStop = stopMicRef.current;
+      stopMicRef.current = null;
+      prevStop();
+    }
+
     if (!voiceEnabledRef.current || !ttsOk) {
       if (listenAfter && callActiveRef.current && autoListenRef.current && recOk) {
-        window.setTimeout(openMicForTurn, 200);
+        window.setTimeout(openMicForTurn, 400);
       } else {
         setCallPhase('waiting');
       }
@@ -201,7 +221,7 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
         return;
       }
       if (listenAfter && autoListenRef.current && recOk) {
-        window.setTimeout(openMicForTurn, 420);
+        window.setTimeout(openMicForTurn, 650);
       } else {
         setCallPhase('waiting');
       }
