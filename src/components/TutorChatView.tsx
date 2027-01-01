@@ -305,10 +305,11 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
         { text: step.expectedTarget, lang: activeLang, rate: speechRate },
       ];
       if (nextStep) {
-        segments.push(
-          { text: nextStep.teacherExplain, lang: 'en', rate: 0.96 },
-          { text: nextStep.promptAsk, lang: 'en', rate: 0.96 },
-        );
+        segments.push({
+          text: `${nextStep.teacherExplain} ${nextStep.promptAsk}`,
+          lang: 'en',
+          rate: 0.96,
+        });
       } else {
         segments.push({
           text: `You finished every step of your live ${DIALECT_INFO[activeLang].label} call! Great work.`,
@@ -689,6 +690,12 @@ export function TutorChatView({ initialLang, speechRate }: TutorChatViewProps) {
 
             <div ref={bottomRef} />
           </div>
+
+          {callPhase === 'waiting' && (
+            <div className="mx-5 mb-2 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-medium text-sky-950">
+              Your turn! Tap <strong>Tap to speak</strong> below and say your answer, or type it in the box.
+            </div>
+          )}
 
           {micNote && (
             <div className="mx-5 mb-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">

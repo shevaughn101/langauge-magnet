@@ -295,18 +295,38 @@ export function speakSegments(segments: SpeechSegment[], onAllEnd?: () => void):
         if (voice) utterance.voice = voice;
 
         let settled = false;
+        let safetyTimer = 0;
+        let keepAlive = 0;
+
         const finish = () => {
           if (settled) return;
           settled = true;
+          if (safetyTimer) window.clearTimeout(safetyTimer);
+          if (keepAlive) window.clearInterval(keepAlive);
           resolve();
         };
 
-        utterance.onend = () => window.setTimeout(finish, 110);
-        utterance.onerror = () => window.setTimeout(finish, 60);
+        utterance.onend = () => window.setTimeout(finish, 180);
+        utterance.onerror = () => window.setTimeout(finish, 100);
 
-        // Safety fallback in case a browser never fires onend.
-        const maxMs = Math.max(3000, seg.text.length * 140);
-        window.setTimeout(finish, maxMs);
+        // Workaround for Chromium's ~14-second speechSynthesis auto-pause bug.
+        keepAlive = window.setInterval(() => {
+          if (settled || queueToken !== currentToken) {
+            window.clearInterval(keepAlive);
+            return;
+          }
+          try {
+            if (window.speechSynthesis.paused) {
+              window.speechSynthesis.resume();
+            }
+          } catch {
+            // Ignore resume errors.
+          }
+        }, 4000);
+
+        // Properly cleared safety fallback in case a browser never fires onend.
+        const maxMs = Math.max(3500, seg.text.length * 115);
+        safetyTimer = window.setTimeout(finish, maxMs);
 
         try {
           window.speechSynthesis.speak(utterance);

@@ -38,12 +38,12 @@ export const TUTOR_TRACKS: Record<LanguageCode, TutorTrack> = {
       {
         id: 'es-t2',
         teacherExplain:
-          'Now let us add action. "I want" is "quiero". Whenever you follow it with another verb, just keep that second verb plain (infinitive), like "hablar" (to speak).',
+          'Nice! Now add action: "I want" is "quiero". Keep the next verb plain, like "hablar" (to speak).',
         promptAsk: 'Try telling me: "I want to speak Spanish."',
         expectedTarget: 'Quiero hablar español',
         hint: 'quiero + hablar + español.',
         whyFix: 'Only conjugate the first verb (quiero); keep "hablar" in its raw -ar form.',
-        praiseReply: 'Muy bien! Notice how natural that sounds without any extra filler.',
+        praiseReply: 'Muy bien! Natural and clean.',
       },
       {
         id: 'es-t3',
