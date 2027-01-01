@@ -120,6 +120,8 @@ interface SpeechRecognitionInstance {
   maxAlternatives: number;
   continuous: boolean;
   onstart: (() => void) | null;
+  onaudiostart: (() => void) | null;
+  onspeechstart: (() => void) | null;
   onresult: ((event: SpeechRecognitionResultEvent) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
@@ -143,189 +145,339 @@ export function isSpeechRecognitionSupported(): boolean {
   return getRecognitionCtor() !== null;
 }
 
+export interface SpeechCaptureOptions {
+  lang: LanguageCode;
+  fromUserGesture?: boolean;
+  audioStartTimeoutMs?: number;
+  speechStartTimeoutMs?: number;
+  onStart?: () => void;
+  onAudioStart?: () => void;
+  onSpeechStart?: () => void;
+  onInterim: (transcript: string) => void;
+  onFinal: (transcript: string, reason: string) => void;
+  onError: (message: string, endReason: string) => void;
+  onEnd: (endReason: string) => void;
+}
+
 let activeInstance: SpeechRecognitionInstance | null = null;
 let currentSessionId = 0;
-let lastTeardownAt = 0;
+let activeAudioTimer: number | null = null;
+let activeSpeechTimer: number | null = null;
+let activeStartTimer: number | null = null;
 
-function clearActiveRecognition() {
+function clearTimers() {
+  if (activeAudioTimer !== null) {
+    window.clearTimeout(activeAudioTimer);
+    activeAudioTimer = null;
+  }
+  if (activeSpeechTimer !== null) {
+    window.clearTimeout(activeSpeechTimer);
+    activeSpeechTimer = null;
+  }
+  if (activeStartTimer !== null) {
+    window.clearTimeout(activeStartTimer);
+    activeStartTimer = null;
+  }
+}
+
+function detachHandlers(rec: SpeechRecognitionInstance) {
+  rec.onstart = null;
+  rec.onaudiostart = null;
+  rec.onspeechstart = null;
+  rec.onresult = null;
+  rec.onerror = null;
+  rec.onend = null;
+}
+
+/**
+ * Deterministically tears down any active or pending SpeechRecognition instance
+ * and cancels all watchdogs. Safe to call on turn transitions, text submit, and unmount.
+ */
+export function teardownSpeechCapture(): void {
+  currentSessionId += 1;
+  clearTimers();
   if (activeInstance) {
     const prev = activeInstance;
     activeInstance = null;
-    lastTeardownAt = Date.now();
-    prev.onstart = null;
-    prev.onresult = null;
-    prev.onerror = null;
-    prev.onend = null;
+    detachHandlers(prev);
     try {
       prev.abort?.();
     } catch {
-      // Ignore abort errors on cleanup.
+      try {
+        prev.stop();
+      } catch {
+        // Ignore teardown errors on already-stopped instances.
+      }
     }
   }
 }
 
 /**
- * Captures a single utterance cleanly with unique session IDs and teardown cooldown
- * so consecutive turns (Step 1 -> Step 2 -> Step 3) never stall or drop audio in Chrome/Edge.
+ * Captures a single utterance cleanly with:
+ * - Fresh SpeechRecognition instance per turn (never reuses a wedged WebKit object)
+ * - Unique sessionId gating to discard stale callbacks from prior turns
+ * - Immediate start inside user gesture when fromUserGesture=true (required by iOS Safari)
+ * - onaudiostart (2.5s) and onspeechstart (7s) watchdogs to recover from silent stalls
+ * - Single InvalidStateError retry with a fresh instance
  */
 export function startSpeechCapture({
   lang,
+  fromUserGesture = false,
+  audioStartTimeoutMs = 2500,
+  speechStartTimeoutMs = 7000,
   onStart,
+  onAudioStart,
+  onSpeechStart,
   onInterim,
   onFinal,
   onError,
   onEnd,
-}: {
-  lang: LanguageCode;
-  onStart?: () => void;
-  onInterim: (transcript: string) => void;
-  onFinal: (transcript: string) => void;
-  onError: (message: string) => void;
-  onEnd: () => void;
-}): (() => void) | null {
+}: SpeechCaptureOptions): (() => void) | null {
   const Ctor = getRecognitionCtor();
   if (!Ctor) {
-    onError('Browser speech recognition is unavailable here (use Chrome or Edge, or type your reply below).');
+    onError(
+      'Browser speech recognition is unavailable here (use Safari on iPad, Chrome, or Edge — or type your reply below).',
+      'unsupported',
+    );
     return null;
   }
 
-  clearActiveRecognition();
+  teardownSpeechCapture();
   stopSpeaking();
 
-  currentSessionId += 1;
   const sessionId = currentSessionId;
-
-  const rec = new Ctor();
-  activeInstance = rec;
-  rec.lang = DIALECT_INFO[lang].bcp47;
-  rec.interimResults = true;
-  rec.maxAlternatives = 3;
-  rec.continuous = false;
+  const isCurrent = () => sessionId === currentSessionId;
 
   let stoppedByUser = false;
   let latestTranscript = '';
   let deliveredFinal = false;
+  let audioStarted = false;
+  let speechStarted = false;
+  let retriedInvalidState = false;
 
-  const isCurrent = () => sessionId === currentSessionId;
-
-  const finalize = () => {
+  const finalize = (reason: string) => {
     if (!isCurrent() || deliveredFinal) return;
     deliveredFinal = true;
-    const text = latestTranscript.trim();
-    if (activeInstance === rec) {
+    clearTimers();
+    if (activeInstance) {
+      const current = activeInstance;
       activeInstance = null;
-      lastTeardownAt = Date.now();
+      detachHandlers(current);
     }
-    rec.onstart = null;
-    rec.onresult = null;
-    rec.onerror = null;
-    rec.onend = null;
 
+    const text = latestTranscript.trim();
     if (text) {
-      onFinal(text);
+      // Defer delivery out of WebKit's synchronous onend stack so TTS never collides with AVAudioSession teardown.
+      window.setTimeout(() => {
+        if (!isCurrent()) return;
+        onFinal(text, reason);
+      }, 0);
     } else {
-      onEnd();
+      window.setTimeout(() => {
+        if (!isCurrent()) return;
+        onEnd(reason);
+      }, 0);
     }
   };
 
-  rec.onstart = () => {
-    if (!isCurrent()) return;
-    onStart?.();
+  const fail = (message: string, endReason: string) => {
+    if (!isCurrent() || deliveredFinal) return;
+    deliveredFinal = true;
+    clearTimers();
+    if (activeInstance) {
+      const current = activeInstance;
+      activeInstance = null;
+      detachHandlers(current);
+      try {
+        current.abort?.();
+      } catch {
+        // Ignore abort errors.
+      }
+    }
+    window.setTimeout(() => {
+      if (!isCurrent()) return;
+      onError(message, endReason);
+    }, 0);
   };
 
-  rec.onresult = (event) => {
-    if (!isCurrent()) return;
-    const pieces: string[] = [];
-    for (let i = 0; i < event.results.length; i += 1) {
-      const t = event.results[i]?.[0]?.transcript ?? '';
-      if (t.trim()) pieces.push(t.trim());
-    }
-    latestTranscript = pieces.join(' ').trim();
-    if (latestTranscript) {
-      onInterim(latestTranscript);
-    }
-  };
+  const createAndStart = (attempt: number) => {
+    if (!isCurrent() || deliveredFinal) return;
 
-  rec.onerror = (event) => {
-    if (!isCurrent()) return;
+    const rec = new Ctor();
+    activeInstance = rec;
+    rec.lang = DIALECT_INFO[lang].bcp47;
+    rec.interimResults = true;
+    rec.maxAlternatives = 3;
+    rec.continuous = false;
 
-    if (event.error === 'aborted') {
-      if (stoppedByUser || latestTranscript.trim()) {
-        finalize();
-      } else {
-        clearActiveRecognition();
-        onError(
-          'Browser aborted mic capture (common in Brave or when another app holds the mic). Try Chrome/Edge, check the mic icon, or type your reply right below to still get graded.',
+    rec.onstart = () => {
+      if (!isCurrent()) return;
+      onStart?.();
+      // Watchdog: if iOS Safari fires onstart but never delivers audio frames, abort cleanly and ask for retry.
+      activeAudioTimer = window.setTimeout(() => {
+        if (!isCurrent() || audioStarted || latestTranscript.trim()) return;
+        fail(
+          'Microphone started but received no audio frames (common on iOS Safari right after audio playback). Tap Speak again or type your reply.',
+          'audio_start_timeout',
         );
-        onEnd();
+      }, audioStartTimeoutMs);
+    };
+
+    rec.onaudiostart = () => {
+      if (!isCurrent()) return;
+      audioStarted = true;
+      if (activeAudioTimer !== null) {
+        window.clearTimeout(activeAudioTimer);
+        activeAudioTimer = null;
       }
-      return;
-    }
+      onAudioStart?.();
 
-    if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-      clearActiveRecognition();
-      onError('Microphone permission is blocked. Allow mic access in the address bar, or type your reply below.');
-      onEnd();
-      return;
-    }
+      activeSpeechTimer = window.setTimeout(() => {
+        if (!isCurrent() || speechStarted || latestTranscript.trim()) return;
+        fail(
+          'No speech detected after mic opened. Speak clearly right after tapping Speak, or type your reply below.',
+          'speech_start_timeout',
+        );
+      }, speechStartTimeoutMs);
+    };
 
-    if (event.error === 'no-speech') {
-      if (latestTranscript.trim()) {
-        finalize();
-      } else {
-        clearActiveRecognition();
-        onError('No speech heard. Speak right after "Mic LIVE", or type your reply below.');
-        onEnd();
+    rec.onspeechstart = () => {
+      if (!isCurrent()) return;
+      audioStarted = true;
+      speechStarted = true;
+      if (activeAudioTimer !== null) {
+        window.clearTimeout(activeAudioTimer);
+        activeAudioTimer = null;
       }
-      return;
-    }
+      if (activeSpeechTimer !== null) {
+        window.clearTimeout(activeSpeechTimer);
+        activeSpeechTimer = null;
+      }
+      onSpeechStart?.();
+    };
 
-    if (event.error === 'network') {
-      clearActiveRecognition();
-      onError('Speech service could not connect (Brave/offline blocks browser speech). Type your reply below to check it.');
-      onEnd();
-      return;
-    }
+    rec.onresult = (event) => {
+      if (!isCurrent()) return;
+      audioStarted = true;
+      speechStarted = true;
+      if (activeAudioTimer !== null) {
+        window.clearTimeout(activeAudioTimer);
+        activeAudioTimer = null;
+      }
+      if (activeSpeechTimer !== null) {
+        window.clearTimeout(activeSpeechTimer);
+        activeSpeechTimer = null;
+      }
+      const pieces: string[] = [];
+      for (let i = 0; i < event.results.length; i += 1) {
+        const t = event.results[i]?.[0]?.transcript ?? '';
+        if (t.trim()) pieces.push(t.trim());
+      }
+      latestTranscript = pieces.join(' ').trim();
+      if (latestTranscript) {
+        onInterim(latestTranscript);
+      }
+    };
 
-    if (event.error === 'audio-capture') {
-      clearActiveRecognition();
-      onError('No active microphone found. Check Windows Sound Input settings, or type your reply below.');
-      onEnd();
-      return;
-    }
+    rec.onerror = (event) => {
+      if (!isCurrent()) return;
+      const err = event.error || 'unknown';
 
-    clearActiveRecognition();
-    onError(`Mic unavailable (${event.error}). You can type what you said below to check it.`);
-    onEnd();
-  };
+      if (err === 'aborted') {
+        if (stoppedByUser || latestTranscript.trim()) {
+          finalize('user_stopped');
+        } else {
+          fail(
+            'Microphone session was interrupted. Tap Speak again or type your reply below.',
+            'aborted',
+          );
+        }
+        return;
+      }
 
-  rec.onend = () => {
-    if (!isCurrent()) return;
-    finalize();
-  };
+      if (err === 'not-allowed' || err === 'service-not-allowed') {
+        fail(
+          'Microphone permission is blocked. Allow microphone access in Safari/browser settings, or type your reply below.',
+          err,
+        );
+        return;
+      }
 
-  // Ensure Chrome/Edge audio hardware has fully released the previous TTS/recognition session.
-  const msSinceTeardown = Date.now() - lastTeardownAt;
-  const startDelayMs = Math.max(220, 320 - msSinceTeardown);
+      if (err === 'no-speech') {
+        if (latestTranscript.trim()) {
+          finalize('no_speech_with_text');
+        } else {
+          fail(
+            'No speech heard. Speak right after tapping Speak, or type your reply below.',
+            'no-speech',
+          );
+        }
+        return;
+      }
 
-  window.setTimeout(() => {
-    if (!isCurrent() || activeInstance !== rec) return;
+      if (err === 'network') {
+        fail(
+          'Speech service could not connect (Brave/offline blocks browser speech). Type your reply below to check it.',
+          'network',
+        );
+        return;
+      }
+
+      if (err === 'audio-capture') {
+        fail(
+          'No active microphone detected. Check device microphone settings, or type your reply below.',
+          'audio-capture',
+        );
+        return;
+      }
+
+      fail(`Mic unavailable (${err}). Tap Speak again or type what you said below.`, err);
+    };
+
+    rec.onend = () => {
+      if (!isCurrent()) return;
+      finalize(stoppedByUser ? 'user_stopped' : latestTranscript.trim() ? 'recognition_end_text' : 'recognition_end_empty');
+    };
+
     try {
       rec.start();
-    } catch {
-      clearActiveRecognition();
-      onError('Could not start mic right now. Wait one second and tap Speak again.');
-      onEnd();
+    } catch (e) {
+      const errName = e instanceof Error ? e.name : '';
+      if (errName === 'InvalidStateError' && !retriedInvalidState && attempt === 0) {
+        retriedInvalidState = true;
+        detachHandlers(rec);
+        try {
+          rec.abort?.();
+        } catch {
+          // Ignore abort errors.
+        }
+        activeInstance = null;
+        activeStartTimer = window.setTimeout(() => createAndStart(1), 160);
+        return;
+      }
+      fail('Could not start mic right now. Tap Speak again or type what you said below.', errName || 'start_failed');
     }
-  }, startDelayMs);
+  };
+
+  if (fromUserGesture) {
+    // Keep rec.start() synchronously inside the tap handler for iOS Safari WebKit.
+    createAndStart(0);
+  } else {
+    activeStartTimer = window.setTimeout(() => createAndStart(0), 260);
+  }
 
   return () => {
     if (!isCurrent()) return;
     stoppedByUser = true;
-    try {
-      rec.stop();
-    } catch {
-      finalize();
+    clearTimers();
+    if (activeInstance) {
+      try {
+        activeInstance.stop();
+      } catch {
+        finalize('manual_stop_fallback');
+      }
+    } else {
+      finalize('manual_stop_no_instance');
     }
   };
 }

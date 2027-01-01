@@ -8,7 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "validate:packs": "node scripts/validate-packs.mjs",
-    "test": "node scripts/validate-packs.mjs && node --test server/app.test.mjs"
+    "test": "node scripts/validate-packs.mjs && node --test server/app.test.mjs server/live-call.test.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
